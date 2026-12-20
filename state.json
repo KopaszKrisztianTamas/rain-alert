@@ -5,5 +5,8 @@
   "lastAlertSentAt": null,
   "errorHandlerState": "OK",
   "errorHandlerFailures": 0,
-  "lastErrorAt": null
+  "lastErrorAt": null,
+  "lastTelegramStatus": null,
+  "lastTelegramAt": null,
+  "lastTelegramError": null
 }
