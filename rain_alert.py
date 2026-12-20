@@ -453,7 +453,9 @@ def main() -> None:
         current_step = "Track Success State"
         handle_api_success(state)
 
-        critical = analysis["maxPer15min"] >= 0.1 or analysis["totalWindow"] >= 0.2
+        
+        # critical = analysis["maxPer15min"] >= 0.1 or analysis["totalWindow"] >= 0.2
+        critical = True
         if critical:
             last_alert = state.get("lastAlertSentAt")
             if not last_alert or (now_ts - last_alert) >= ONE_HOUR_SEC:
