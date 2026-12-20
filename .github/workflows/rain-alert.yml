@@ -1,0 +1,63 @@
+name: Rain Alert Email
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Időablak figyelmen kívül hagyása (teszteléshez)"
+        required: false
+        default: "false"
+      dry_run:
+        description: "Tesztmód (nincs e-mail küldés és state.json mentés)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rain-alert
+  cancel-in-progress: false
+
+jobs:
+  check-rain:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Repó letöltése
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Python beállítása
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Esőriasztó szkript futtatása
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ALERT_RECIPIENT: ${{ secrets.ALERT_RECIPIENT }}
+          FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: python rain_alert.py
+
+      - name: state.json mentése (ha változott)
+        if: always() && github.event.inputs.dry_run != 'true'
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state.json
+            git commit -m "chore: update rain alert state"
+            for i in 1 2 3; do
+              if git pull --rebase origin "$BRANCH_NAME" && git push origin "HEAD:$BRANCH_NAME"; then
+                exit 0
+              fi
+              sleep 2
+            done
+            echo "state.json push sikertelen 3 próbálkozás után."
+            exit 1
+          fi
