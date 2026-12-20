@@ -19,7 +19,7 @@ API_URL = "https://api.open-meteo.com/v1/forecast"
 
 MAX_TRIES = 3
 API_TIMEOUT_SEC = 6
-WAIT_BETWEEN_TRIES_SEC = 1
+WAIT_BETWEEN_TRIES_SEC = 10
 SMTP_TIMEOUT_SEC = 10
 
 ONE_HOUR_SEC = 3600
@@ -132,12 +132,21 @@ def send_email(subject: str, body: str) -> None:
     msg["Subject"] = subject
     msg.set_content(body)
 
-    try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SEC) as server:
-            server.login(SMTP_USER, SMTP_APP_PASSWORD)
-            server.send_message(msg)
-    except Exception as exc:
-        raise SmtpSendError(f"SMTP levélküldési hiba: {exc}") from exc
+    last_err = None
+    for attempt in range(1, MAX_TRIES + 1):
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SEC) as server:
+                server.login(SMTP_USER, SMTP_APP_PASSWORD)
+                server.send_message(msg)
+            return
+        except Exception as exc:
+            last_err = exc
+            if attempt < MAX_TRIES:
+                print(f"SMTP próba #{attempt} sikertelen ({exc}), újrapróbálkozás {WAIT_BETWEEN_TRIES_SEC} mp múlva...")
+                time.sleep(WAIT_BETWEEN_TRIES_SEC)
+
+    raise SmtpSendError(f"SMTP levélküldési hiba ({MAX_TRIES} próba után): {last_err}") from last_err
+
 
 
 def fetch_forecast() -> dict:
