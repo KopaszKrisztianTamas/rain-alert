@@ -123,10 +123,7 @@ def send_email(subject: str, body: str) -> None:
     msg.set_content(body)
 
     try:
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT_SEC) as server:
-            server.ehlo()
-            server.starttls()
-            server.ehlo()
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SEC) as server:
             server.login(SMTP_USER, SMTP_APP_PASSWORD)
             server.send_message(msg)
     except Exception as exc:
