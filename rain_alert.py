@@ -471,21 +471,21 @@ def analyze_rain(data: dict) -> dict:
         category = "3. fokozat - Felhőszakadás / viharos eső"
         advice = (
             "FIGYELEM: Felhőszakadás-szerű, viharos eső várható 2,5 órán belül – "
-            "a szabadtéri futás hamarosan veszélyessé és élvezhetetlenné válik!"
+            "a futás hamarosan VESZÉLYESSÉ válik az esőben!"
         )
     elif max_per_15min >= 1.5 or total_for_level >= 6:
         level = 2
         category = "2. fokozat - Erős eső / intenzív zápor"
         advice = (
             "Erős, intenzív esőzés érkezik 2,5 órán belül – "
-            "indulj el futni azonnal, vagy ma inkább csak esőkabátban / futópadon tervezz!"
+            "indulj el futni azonnal mert később már csak DURVA esőben lehet!"
         )
     else:
         level = 1
         category = "1. fokozat - Mérsékelt, áztató eső"
         advice = (
             "Mérsékelt eső közeleg 2,5 órán belül – "
-            "ha még ma nem futottál, most érdemes elindulni, hogy szárazon megúszd!"
+            "indulj el futni azonnal mert később már csak ENYHE esőben lehet!"
         )
 
     return {
