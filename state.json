@@ -1,6 +1,6 @@
 {
   "state": "OK",
-  "consecutiveFailures": 1,
+  "consecutiveFailures": 0,
   "consecutiveSuccesses": 0,
   "lastAlertSentAt": null,
   "errorHandlerState": "OK",
