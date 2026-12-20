@@ -47,6 +47,16 @@ class SmtpSendError(RuntimeError):
     """Külön kivétel SMTP-hibákra, hogy ne próbáljuk újra ugyanazon a szerveren az Error Handlert."""
 
 
+def get_rain_description(mm: float) -> str:
+    if mm < 1:
+        return "szemerkélő eső"
+    elif mm <= 5:
+        return "gyenge eső"
+    elif mm <= 50:
+        return "intenzív eső"
+    else:
+        return "felhőszakadás"
+
 def validate_config() -> None:
     missing = [
         name
@@ -327,8 +337,8 @@ def main() -> None:
                 subject = f"Esőriasztás [{analysis['rainCategory']}]"
                 body = (
                     f"{analysis['rainAdvice']}\n\n"
-                    f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm\n"
-                    f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm\n"
+                    f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm ({get_rain_description(analysis['totalWindow'])})\n"
+                    f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm ({get_rain_description(analysis['maxPer15min'])})\n"
                     f"Az előrejelzés kezdete: {analysis['firstTime']}"
                 )
                 send_email(subject, body)
