@@ -1,13 +1,12 @@
 import json
 import math
 import os
-import smtplib
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
-from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -20,16 +19,17 @@ API_URL = "https://api.open-meteo.com/v1/forecast"
 MAX_TRIES = 3
 API_TIMEOUT_SEC = 6
 WAIT_BETWEEN_TRIES_SEC = 10
-SMTP_TIMEOUT_SEC = 10
+MAX_RETRY_AFTER_SEC = 60
+TELEGRAM_TIMEOUT_SEC = 10
+TELEGRAM_MAX_MESSAGE_LEN = 4096
 
 ONE_HOUR_SEC = 3600
 CONSECUTIVE_THRESHOLD = 3
 
 STATE_FILE = Path("state.json")
 
-SMTP_USER = os.environ.get("GMAIL_USER", "")
-SMTP_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "")
-RECIPIENT = os.environ.get("ALERT_RECIPIENT", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FORCE_RUN = os.environ.get("FORCE_RUN", "").lower() == "true"
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() == "true"
 
@@ -42,28 +42,65 @@ RUN_URL = (
     else "n/a"
 )
 
+LEGACY_STATE_KEYS = ("lastEmailStatus", "lastEmailAt", "lastEmailError")
+NON_RETRYABLE_HTTP_CODES = {400, 401, 403, 404}
 
-class SmtpSendError(RuntimeError):
-    """Külön kivétel SMTP-hibákra, hogy ne próbáljuk újra ugyanazon a szerveren az Error Handlert."""
+
+class TelegramSendError(RuntimeError):
+    """Külön kivétel Telegram-hibákra, hogy ne próbáljuk újra ugyanazon a csatornán az Error Handlert."""
 
 
-def get_rain_description(mm: float) -> str:
-    if mm < 1:
-        return "szemerkélő eső"
-    elif mm <= 5:
-        return "gyenge eső"
-    elif mm <= 50:
-        return "intenzív eső"
-    else:
-        return "felhőszakadás"
+def mask_secret(text: str) -> str:
+    if not TELEGRAM_BOT_TOKEN:
+        return text
+    masked = text.replace(TELEGRAM_BOT_TOKEN, "***")
+    encoded_token = urllib.parse.quote(TELEGRAM_BOT_TOKEN, safe="")
+    if encoded_token != TELEGRAM_BOT_TOKEN:
+        masked = masked.replace(encoded_token, "***")
+    return masked
+
+
+def parse_retry_after(error_body: str) -> int | None:
+    try:
+        payload = json.loads(error_body)
+        retry_after = (payload.get("parameters") or {}).get("retry_after")
+        if (
+            not isinstance(retry_after, bool)
+            and isinstance(retry_after, (int, float))
+            and retry_after > 0
+        ):
+            return min(int(math.ceil(retry_after)), MAX_RETRY_AFTER_SEC)
+    except Exception:
+        pass
+    return None
+
+
+def describe_15min_rain(mm: float) -> str:
+    if mm >= 3.0:
+        return "felhőszakadás / viharos eső"
+    if mm >= 1.5:
+        return "erős eső / intenzív zápor"
+    if mm >= 0.3:
+        return "mérsékelt, áztató eső"
+    return "szemerkélő / gyenge eső"
+
+
+def describe_total_window_rain(mm: float) -> str:
+    if mm >= 12.0:
+        return "felhőszakadás / viharos eső"
+    if mm >= 6.0:
+        return "erős eső / intenzív zápor"
+    if mm >= 1.0:
+        return "mérsékelt, áztató eső"
+    return "szemerkélő / gyenge eső"
+
 
 def validate_config() -> None:
     missing = [
         name
         for name, val in (
-            ("GMAIL_USER", SMTP_USER),
-            ("GMAIL_APP_PASSWORD", SMTP_APP_PASSWORD),
-            ("ALERT_RECIPIENT", RECIPIENT),
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
+            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
         )
         if not val
     ]
@@ -74,8 +111,8 @@ def validate_config() -> None:
             return
         raise RuntimeError(msg)
 
-    if any(ch.isspace() for ch in SMTP_APP_PASSWORD):
-        msg = "A GMAIL_APP_PASSWORD szóközt tartalmaz – másold be szóközök nélkül!"
+    if any(ch.isspace() for ch in TELEGRAM_BOT_TOKEN) or any(ch.isspace() for ch in TELEGRAM_CHAT_ID):
+        msg = "A TELEGRAM_BOT_TOKEN vagy a TELEGRAM_CHAT_ID szóközt tartalmaz – másold be szóközök nélkül!"
         if DRY_RUN:
             print(f"[DRY_RUN FIGYELMEZTETÉS] {msg}")
             return
@@ -96,6 +133,9 @@ def default_state() -> dict:
         "errorHandlerState": "OK",
         "errorHandlerFailures": 0,
         "lastErrorAt": None,
+        "lastTelegramStatus": None,
+        "lastTelegramAt": None,
+        "lastTelegramError": None,
     }
 
 
@@ -106,7 +146,8 @@ def load_state() -> dict:
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("A state.json gyökéreleme nem JSON objektum.")
-        return {**default_state(), **data}
+        cleaned = {k: v for k, v in data.items() if k not in LEGACY_STATE_KEYS}
+        return {**default_state(), **cleaned}
     except Exception as exc:
         raise RuntimeError(f"Sérült vagy olvashatatlan state.json: {exc}") from exc
 
@@ -121,32 +162,79 @@ def save_state(state: dict) -> None:
     )
 
 
-def send_email(subject: str, body: str) -> None:
+def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
+    text = f"{subject}\n\n{body}" if subject else body
+    if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
+        text = text[: TELEGRAM_MAX_MESSAGE_LEN - 3] + "..."
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = json.dumps({
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+    }).encode("utf-8")
+
     if DRY_RUN:
-        print(f"[DRY_RUN] E-mail küldés kihagyva.\n  Tárgy: {subject}\n  Szöveg:\n{body}")
+        print(f"[DRY_RUN] Telegram üzenet kihagyva (payload: {len(payload)} bájt).\n  Szöveg:\n{text}")
         return
 
-    msg = EmailMessage()
-    msg["From"] = SMTP_USER
-    msg["To"] = RECIPIENT
-    msg["Subject"] = subject
-    msg.set_content(body)
+    last_err_text = "ismeretlen hiba"
+    attempts_used = 0
 
-    last_err = None
     for attempt in range(1, MAX_TRIES + 1):
+        attempts_used = attempt
         try:
-            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_SEC) as server:
-                server.login(SMTP_USER, SMTP_APP_PASSWORD)
-                server.send_message(msg)
+            req = urllib.request.Request(
+                url,
+                data=payload,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
+                resp_data = json.loads(resp.read().decode("utf-8"))
+                if not resp_data.get("ok"):
+                    raise RuntimeError(f"Telegram API hiba: {resp_data}")
+            if state is not None:
+                state["lastTelegramStatus"] = "OK"
+                state["lastTelegramAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+                state["lastTelegramError"] = None
             return
-        except Exception as exc:
-            last_err = exc
+        except urllib.error.HTTPError as http_exc:
+            detail = ""
+            try:
+                detail = http_exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raw_msg = f"HTTP {http_exc.code} {http_exc.reason}" + (f" – {detail}" if detail else "")
+            last_err_text = mask_secret(raw_msg)
+            if http_exc.code in NON_RETRYABLE_HTTP_CODES:
+                break
             if attempt < MAX_TRIES:
-                print(f"SMTP próba #{attempt} sikertelen ({exc}), újrapróbálkozás {WAIT_BETWEEN_TRIES_SEC} mp múlva...")
+                wait_sec = WAIT_BETWEEN_TRIES_SEC
+                if http_exc.code == 429:
+                    retry_after = parse_retry_after(detail)
+                    if retry_after is not None:
+                        wait_sec = retry_after
+                print(
+                    f"Telegram próba #{attempt} sikertelen ({last_err_text}), "
+                    f"újrapróbálkozás {wait_sec} mp múlva..."
+                )
+                time.sleep(wait_sec)
+        except Exception as exc:
+            last_err_text = mask_secret(str(exc))
+            if attempt < MAX_TRIES:
+                print(
+                    f"Telegram próba #{attempt} sikertelen ({last_err_text}), "
+                    f"újrapróbálkozás {WAIT_BETWEEN_TRIES_SEC} mp múlva..."
+                )
                 time.sleep(WAIT_BETWEEN_TRIES_SEC)
 
-    raise SmtpSendError(f"SMTP levélküldési hiba ({MAX_TRIES} próba után): {last_err}") from last_err
+    err_text = f"Telegram küldési hiba ({attempts_used} próba után): {last_err_text}"
+    if state is not None:
+        state["lastTelegramStatus"] = "ERROR"
+        state["lastTelegramAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+        state["lastTelegramError"] = last_err_text
 
+    raise TelegramSendError(err_text)
 
 
 def fetch_forecast() -> dict:
@@ -159,18 +247,28 @@ def fetch_forecast() -> dict:
     })
     url = f"{API_URL}?{params}"
     last_err = None
+    attempts_used = 0
 
     for attempt in range(1, MAX_TRIES + 1):
+        attempts_used = attempt
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/1.5"})
+            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.2"})
             with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as http_exc:
+            last_err = f"HTTP {http_exc.code} {http_exc.reason}"
+            if http_exc.code in NON_RETRYABLE_HTTP_CODES:
+                break
+            if attempt < MAX_TRIES:
+                time.sleep(WAIT_BETWEEN_TRIES_SEC)
         except Exception as err:
             last_err = err
             if attempt < MAX_TRIES:
                 time.sleep(WAIT_BETWEEN_TRIES_SEC)
 
-    raise RuntimeError(f"Open-Meteo API lekérdezés sikertelen ({MAX_TRIES} próba után): {last_err}")
+    raise RuntimeError(
+        f"Open-Meteo API lekérdezés sikertelen ({attempts_used} próba után): {last_err}"
+    )
 
 
 def analyze_rain(data: dict) -> dict:
@@ -178,24 +276,37 @@ def analyze_rain(data: dict) -> dict:
     raw_precip = minutely.get("precipitation") or []
     times = minutely.get("time") or []
 
-    precip = []
-    for p in raw_precip:
+    if not times:
+        raise RuntimeError("Az Open-Meteo válasz nem tartalmaz időbélyeget.")
+
+    if len(times) != len(raw_precip):
+        print(
+            f"[FIGYELMEZTETÉS] Open-Meteo lista-eltérés: "
+            f"times={len(times)}, precipitation={len(raw_precip)}."
+        )
+
+    valid_pairs = []
+    for t, p in zip(times, raw_precip):
         if p is None:
             continue
         val = float(p)
         if math.isfinite(val):
-            precip.append(val)
+            valid_pairs.append((t, max(0.0, val)))
 
-    if not precip:
+    if not valid_pairs:
         raise RuntimeError("Az Open-Meteo válasz nem tartalmaz érvényes csapadékadatot.")
-    if not times:
-        raise RuntimeError("Az Open-Meteo válasz nem tartalmaz időbélyeget.")
+
+    first_time = valid_pairs[0][0]
+    rain_start_time = next(
+        (t for t, val in valid_pairs if val >= 0.1),
+        next((t for t, val in valid_pairs if val > 0.0), first_time),
+    )
+    precip = [val for _, val in valid_pairs]
 
     max_per_15min = max(precip)
     total_raw = sum(precip)
     total_window = round_half_up(total_raw, 2)
     total_for_level = round_half_up(total_raw, 1)
-    first_time = times[0]
 
     if max_per_15min >= 3 or total_for_level >= 12:
         level = 3
@@ -222,7 +333,9 @@ def analyze_rain(data: dict) -> dict:
     return {
         "maxPer15min": max_per_15min,
         "totalWindow": total_window,
+        "totalForLevel": total_for_level,
         "firstTime": first_time,
+        "rainStartTime": rain_start_time,
         "rainLevel": level,
         "rainCategory": category,
         "rainAdvice": advice,
@@ -245,16 +358,16 @@ def handle_api_failure(state: dict, error_message: str) -> None:
     state["consecutiveFailures"] = failures
 
     if failures >= CONSECUTIVE_THRESHOLD:
-        subject = "Hiba a(z) Rain Alert Email futása közben"
+        subject = "Hiba a(z) Rain Alert futása közben"
         body = (
             f"Az időjárás-előrejelzés lekérdezése {failures} egymást követő "
             "futáson át sikertelen (kb. 30 perc kiesés).\n\n"
             f"Utolsó hibaüzenet: {error_message}\n\n"
             "Amíg a hiba tart, nem küldök újabb értesítést; helyreálláskor jelzem."
         )
-        send_email(subject, body)
+        send_telegram(subject, body, state)
         state["state"] = "ERROR"
-        print("Leállás-értesítő e-mail elküldve.")
+        print("Leállás-értesítő Telegram üzenet elküldve.")
 
 
 def handle_api_success(state: dict) -> None:
@@ -263,14 +376,15 @@ def handle_api_success(state: dict) -> None:
     if state.get("state", "OK") == "ERROR":
         next_successes = int(state.get("consecutiveSuccesses", 0)) + 1
         if next_successes >= CONSECUTIVE_THRESHOLD:
-            send_email(
-                "Helyreállt a Rain Alert Email szolgáltatás",
+            send_telegram(
+                "Helyreállt a Rain Alert szolgáltatás",
                 "Az időjárás-előrejelzés lekérdezése 30 perce (3 egymást követő futás) "
-                "stabilan működik, a Rain Alert Email szolgáltatás helyreállt.",
+                "stabilan működik, a Rain Alert szolgáltatás helyreállt.",
+                state,
             )
             state["state"] = "OK"
             state["consecutiveSuccesses"] = 0
-            print("Helyreállás-értesítő e-mail elküldve.")
+            print("Helyreállás-értesítő Telegram üzenet elküldve.")
         else:
             state["consecutiveSuccesses"] = next_successes
     else:
@@ -283,7 +397,7 @@ def reset_runtime_error_state(state: dict) -> None:
 
 
 def handle_runtime_error(state: dict, last_step: str, error_message: str, now_ts: float) -> None:
-    """Error Handler ág: ERROR állapotban nem generál felesleges state.json commitokat."""
+    """Error Handler ág: ERROR állapotban egy óráig nem küld újabb üzenetet, utána emlékeztetőként újraaktiválódik."""
     last_err = state.get("lastErrorAt")
     if last_err and (now_ts - last_err) > ONE_HOUR_SEC:
         state["errorHandlerState"] = "OK"
@@ -293,32 +407,33 @@ def handle_runtime_error(state: dict, last_step: str, error_message: str, now_ts
         return
 
     state["lastErrorAt"] = now_ts
-    failures = int(state.get("errorHandlerFailures", 0)) + 1
+    failures = min(int(state.get("errorHandlerFailures", 0)) + 1, CONSECUTIVE_THRESHOLD)
     state["errorHandlerFailures"] = failures
 
     if failures >= CONSECUTIVE_THRESHOLD:
-        subject = "Hiba a(z) Rain Alert Email futása közben"
+        subject = "Hiba a(z) Rain Alert futása közben"
         body = (
-            'A(z) "Rain Alert Email" munkafolyamat futása hibával leállt.\n\n'
+            'A(z) "Rain Alert" munkafolyamat futása hibával leállt.\n\n'
             f"Hibaüzenet: {error_message}\n"
             f"Utolsó lefutott csomópont: {last_step}\n"
             f"Futás azonosítója: {RUN_ID}\n"
             f"Futás megnyitása: {RUN_URL}"
         )
-        send_email(subject, body)
+        send_telegram(subject, body, state)
         state["errorHandlerState"] = "ERROR"
-        print("Error Handler értesítő e-mail elküldve.")
+        print("Error Handler Telegram értesítő elküldve.")
 
 
 def main() -> None:
     now_local = datetime.now(TIMEZONE)
     now_ts = time.time()
 
+    validate_config()
+
     if not FORCE_RUN and not in_schedule_window(now_local):
         print(f"Időablakon kívül ({now_local.strftime('%H:%M')} Europe/Budapest), kilépés.")
         return
 
-    validate_config()
     state = load_state()
 
     try:
@@ -327,8 +442,8 @@ def main() -> None:
         print(f"Open-Meteo API hiba: {api_exc}")
         try:
             handle_api_failure(state, str(api_exc))
-        except SmtpSendError as mail_exc:
-            print(f"Leállás-értesítő e-mail küldése sikertelen: {mail_exc}")
+        except TelegramSendError as tg_exc:
+            print(f"Leállás-értesítő Telegram küldése sikertelen: {tg_exc}")
         save_state(state)
         raise SystemExit(1) from api_exc
 
@@ -338,21 +453,23 @@ def main() -> None:
         current_step = "Track Success State"
         handle_api_success(state)
 
-        critical = analysis["maxPer15min"] >= 0.02 or analysis["totalWindow"] >= 0.2
+        critical = analysis["maxPer15min"] >= 0.1 or analysis["totalWindow"] >= 0.2
         if critical:
             last_alert = state.get("lastAlertSentAt")
             if not last_alert or (now_ts - last_alert) >= ONE_HOUR_SEC:
-                current_step = "Send Rain Alert Email"
+                current_step = "Send Rain Alert Telegram"
                 subject = f"Esőriasztás [{analysis['rainCategory']}]"
                 body = (
                     f"{analysis['rainAdvice']}\n\n"
-                    f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm ({get_rain_description(analysis['totalWindow'])})\n"
-                    f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm ({get_rain_description(analysis['maxPer15min'])})\n"
-                    f"Az előrejelzés kezdete: {analysis['firstTime']}"
+                    f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm "
+                    f"({describe_total_window_rain(analysis['totalForLevel'])})\n"
+                    f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm "
+                    f"({describe_15min_rain(analysis['maxPer15min'])})\n"
+                    f"Várható esőkezdet: {analysis['rainStartTime']}"
                 )
-                send_email(subject, body)
+                send_telegram(subject, body, state)
                 state["lastAlertSentAt"] = now_ts
-                print(f"Esőriasztás elküldve: {subject}")
+                print(f"Esőriasztás elküldve Telegramon: {subject}")
             else:
                 print("Kritikus eső várható, de 1 órán belül már ment ki riasztás.")
         else:
@@ -362,16 +479,16 @@ def main() -> None:
             )
 
         reset_runtime_error_state(state)
-    except SmtpSendError as mail_exc:
-        print(f"SMTP hiba ({current_step}): {mail_exc}")
+    except TelegramSendError as tg_exc:
+        print(f"Telegram hiba ({current_step}): {tg_exc}")
         save_state(state)
-        raise SystemExit(1) from mail_exc
+        raise SystemExit(1) from tg_exc
     except Exception as exc:
         print(f"Futási hiba ({current_step}): {exc}")
         try:
             handle_runtime_error(state, current_step, str(exc), now_ts)
-        except SmtpSendError as mail_exc:
-            print(f"Error Handler e-mail küldése sikertelen: {mail_exc}")
+        except TelegramSendError as tg_exc:
+            print(f"Error Handler Telegram küldése sikertelen: {tg_exc}")
         save_state(state)
         raise SystemExit(1) from exc
 
