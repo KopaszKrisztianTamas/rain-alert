@@ -2,11 +2,11 @@
   "state": "OK",
   "consecutiveFailures": 0,
   "consecutiveSuccesses": 0,
-  "lastAlertSentAt": null,
+  "lastAlertSentAt": 1797791198.7567434,
   "errorHandlerState": "OK",
   "errorHandlerFailures": 0,
   "lastErrorAt": null,
-  "lastTelegramStatus": null,
-  "lastTelegramAt": null,
+  "lastTelegramStatus": "OK",
+  "lastTelegramAt": "2026-12-20T19:26:42+01:00",
   "lastTelegramError": null
 }
