@@ -22,6 +22,7 @@ WAIT_BETWEEN_TRIES_SEC = 10
 MAX_RETRY_AFTER_SEC = 60
 TELEGRAM_TIMEOUT_SEC = 10
 TELEGRAM_MAX_MESSAGE_LEN = 4096
+TELEGRAM_UPDATES_LIMIT = 100
 
 ONE_HOUR_SEC = 3600
 CONSECUTIVE_THRESHOLD = 3
@@ -44,10 +45,21 @@ RUN_URL = (
 
 LEGACY_STATE_KEYS = ("lastEmailStatus", "lastEmailAt", "lastEmailError")
 NON_RETRYABLE_HTTP_CODES = {400, 401, 403, 404}
+STATUS_DROP_HTTP_CODES = {400, 404}
 
 
 class TelegramSendError(RuntimeError):
     """Külön kivétel Telegram-hibákra, hogy ne próbáljuk újra ugyanazon a csatornán az Error Handlert."""
+
+    def __init__(
+        self,
+        message: str,
+        retryable: bool = True,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
 
 
 def mask_secret(text: str) -> str:
@@ -60,19 +72,31 @@ def mask_secret(text: str) -> str:
     return masked
 
 
+def is_valid_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_retry_after_payload(payload: object) -> int | None:
+    if not isinstance(payload, dict):
+        return None
+    params = payload.get("parameters")
+    if not isinstance(params, dict):
+        return None
+    retry_after = params.get("retry_after")
+    if (
+        not isinstance(retry_after, bool)
+        and isinstance(retry_after, (int, float))
+        and retry_after > 0
+    ):
+        return min(int(math.ceil(retry_after)), MAX_RETRY_AFTER_SEC)
+    return None
+
+
 def parse_retry_after(error_body: str) -> int | None:
     try:
-        payload = json.loads(error_body)
-        retry_after = (payload.get("parameters") or {}).get("retry_after")
-        if (
-            not isinstance(retry_after, bool)
-            and isinstance(retry_after, (int, float))
-            and retry_after > 0
-        ):
-            return min(int(math.ceil(retry_after)), MAX_RETRY_AFTER_SEC)
+        return parse_retry_after_payload(json.loads(error_body))
     except Exception:
-        pass
-    return None
+        return None
 
 
 def describe_15min_rain(mm: float) -> str:
@@ -136,6 +160,7 @@ def default_state() -> dict:
         "lastTelegramStatus": None,
         "lastTelegramAt": None,
         "lastTelegramError": None,
+        "lastTelegramUpdateId": None,
     }
 
 
@@ -179,9 +204,13 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
 
     last_err_text = "ismeretlen hiba"
     attempts_used = 0
+    retryable = True
+    last_status_code: int | None = None
 
     for attempt in range(1, MAX_TRIES + 1):
         attempts_used = attempt
+        last_status_code = None
+        retryable = True
         try:
             req = urllib.request.Request(
                 url,
@@ -192,13 +221,32 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
             with urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8"))
                 if not resp_data.get("ok"):
-                    raise RuntimeError(f"Telegram API hiba: {resp_data}")
+                    raw_code = resp_data.get("error_code")
+                    if is_valid_int(raw_code):
+                        last_status_code = raw_code
+                    last_err_text = mask_secret(f"Telegram API hiba: {resp_data}")
+                    if last_status_code in NON_RETRYABLE_HTTP_CODES:
+                        retryable = False
+                        break
+                    if attempt < MAX_TRIES:
+                        wait_sec = WAIT_BETWEEN_TRIES_SEC
+                        if last_status_code == 429:
+                            retry_after = parse_retry_after_payload(resp_data)
+                            if retry_after is not None:
+                                wait_sec = retry_after
+                        print(
+                            f"Telegram próba #{attempt} sikertelen ({last_err_text}), "
+                            f"újrapróbálkozás {wait_sec} mp múlva..."
+                        )
+                        time.sleep(wait_sec)
+                    continue
             if state is not None:
                 state["lastTelegramStatus"] = "OK"
                 state["lastTelegramAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
                 state["lastTelegramError"] = None
             return
         except urllib.error.HTTPError as http_exc:
+            last_status_code = http_exc.code
             detail = ""
             try:
                 detail = http_exc.read().decode("utf-8", errors="replace").strip()
@@ -207,6 +255,7 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
             raw_msg = f"HTTP {http_exc.code} {http_exc.reason}" + (f" – {detail}" if detail else "")
             last_err_text = mask_secret(raw_msg)
             if http_exc.code in NON_RETRYABLE_HTTP_CODES:
+                retryable = False
                 break
             if attempt < MAX_TRIES:
                 wait_sec = WAIT_BETWEEN_TRIES_SEC
@@ -234,7 +283,116 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
         state["lastTelegramAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
         state["lastTelegramError"] = last_err_text
 
-    raise TelegramSendError(err_text)
+    raise TelegramSendError(err_text, retryable=retryable, status_code=last_status_code)
+
+
+def is_status_command(text: str) -> bool:
+    raw = text.strip().lower()
+    if raw in ("status", "/status"):
+        return True
+    if raw.startswith("/status@"):
+        parts = raw.split("@", maxsplit=1)
+        return len(parts) == 2 and bool(parts[1]) and not any(ch.isspace() for ch in parts[1])
+    return False
+
+
+def poll_telegram_commands(state: dict) -> tuple[bool, int | None, bool]:
+    """Lekéri az új Telegram üzeneteket.
+
+    Visszaad: (status_requested, max_update_id, state_changed).
+    Ha nincs 'status' kérés, az update_id rögtön frissül; 'status' kérés esetén
+    csak sikeres válaszadás vagy 400/404 hiba után léptetjük.
+    """
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False, None, False
+    if DRY_RUN:
+        print("[DRY_RUN] Telegram getUpdates ellenőrzés kihagyva.")
+        return False, None, False
+
+    params: dict[str, str | int] = {
+        "timeout": 0,
+        "limit": TELEGRAM_UPDATES_LIMIT,
+    }
+    last_update_id = state.get("lastTelegramUpdateId")
+    if is_valid_int(last_update_id):
+        params["offset"] = last_update_id + 1
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates?{urllib.parse.urlencode(params)}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not data.get("ok"):
+            print(f"Telegram getUpdates API hiba: {mask_secret(str(data))}")
+            return False, None, False
+    except Exception as exc:
+        print(f"Telegram getUpdates hiba (nem végzetes): {mask_secret(str(exc))}")
+        return False, None, False
+
+    updates = data.get("result") or []
+    if not updates:
+        return False, None, False
+
+    max_update_id = last_update_id if is_valid_int(last_update_id) else -1
+    status_requested = False
+
+    for upd in updates:
+        upd_id = upd.get("update_id")
+        if is_valid_int(upd_id) and upd_id > max_update_id:
+            max_update_id = upd_id
+
+        msg = upd.get("message") or upd.get("edited_message") or {}
+        chat = msg.get("chat") or {}
+        if str(chat.get("id", "")) != str(TELEGRAM_CHAT_ID):
+            continue
+
+        if is_status_command(msg.get("text") or ""):
+            status_requested = True
+
+    new_update_id = max_update_id if max_update_id >= 0 and max_update_id != last_update_id else None
+    if not status_requested and new_update_id is not None:
+        state["lastTelegramUpdateId"] = new_update_id
+        return False, new_update_id, True
+
+    return status_requested, new_update_id, False
+
+
+def reply_status_if_requested(
+    state: dict,
+    status_requested: bool,
+    new_update_id: int | None,
+    telegram_failed: bool = False,
+) -> bool:
+    """Visszaküldi a friss state.json tartalmát anélkül, hogy felülírná a riasztási státuszmezőket."""
+    if not status_requested:
+        return False
+    if telegram_failed:
+        print("Status válasz kihagyva: ebben a futásban már elbukott egy Telegram küldés.")
+        return False
+
+    preview_state = dict(state)
+    if new_update_id is not None:
+        preview_state["lastTelegramUpdateId"] = new_update_id
+
+    snapshot = json.dumps(preview_state, ensure_ascii=False, indent=2)
+    try:
+        # Szándékosan state=None: a status válasz ne írja felül a lastTelegramStatus / lastTelegramError mezőket.
+        send_telegram("Jelenlegi state.json állapot", snapshot, state=None)
+        print("Status válasz elküldve Telegramon.")
+        if new_update_id is not None:
+            state["lastTelegramUpdateId"] = new_update_id
+            return True
+        return False
+    except TelegramSendError as tg_exc:
+        if tg_exc.status_code in STATUS_DROP_HTTP_CODES and new_update_id is not None:
+            print(
+                f"Status válasz végleges kéréshibával elbukott ({tg_exc}); "
+                "update_id léptetve, hogy ne ragadjon be a parancs."
+            )
+            state["lastTelegramUpdateId"] = new_update_id
+            return True
+        print(f"Status válasz küldése sikertelen (következő futáskor újrapróbáljuk): {tg_exc}")
+        return False
 
 
 def fetch_forecast() -> dict:
@@ -252,7 +410,7 @@ def fetch_forecast() -> dict:
     for attempt in range(1, MAX_TRIES + 1):
         attempts_used = attempt
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.7"})
             with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as http_exc:
@@ -349,7 +507,11 @@ def in_schedule_window(now_local: datetime) -> bool:
 
 
 def handle_api_failure(state: dict, error_message: str) -> None:
-    """API-hiba ág: ERROR állapotban már nem növeli feleslegesen a számlálót."""
+    """API-hiba ág: ERROR állapotban már nem küld új értesítést.
+
+    A consecutiveFailures szándékosan számolja a valós kiesett futásokat, amíg nem vált át ERROR-ba,
+    így késleltetett Telegram-értesítéskor a tényleges kimaradást jeleníti meg.
+    """
     state["consecutiveSuccesses"] = 0
     if state.get("state", "OK") == "ERROR":
         return
@@ -358,11 +520,12 @@ def handle_api_failure(state: dict, error_message: str) -> None:
     state["consecutiveFailures"] = failures
 
     if failures >= CONSECUTIVE_THRESHOLD:
+        safe_err = mask_secret(error_message)
         subject = "Hiba a(z) Rain Alert futása közben"
         body = (
             f"Az időjárás-előrejelzés lekérdezése {failures} egymást követő "
             "futáson át sikertelen (kb. 30 perc kiesés).\n\n"
-            f"Utolsó hibaüzenet: {error_message}\n\n"
+            f"Utolsó hibaüzenet: {safe_err}\n\n"
             "Amíg a hiba tart, nem küldök újabb értesítést; helyreálláskor jelzem."
         )
         send_telegram(subject, body, state)
@@ -370,25 +533,17 @@ def handle_api_failure(state: dict, error_message: str) -> None:
         print("Leállás-értesítő Telegram üzenet elküldve.")
 
 
-def handle_api_success(state: dict) -> None:
-    """Az eredeti n8n Track Success State logikája."""
+def handle_api_success(state: dict) -> bool:
+    """Az eredeti n8n Track Success State logikája. True-t ad vissza, ha helyreállás-értesítőt kell küldeni."""
     state["consecutiveFailures"] = 0
     if state.get("state", "OK") == "ERROR":
         next_successes = int(state.get("consecutiveSuccesses", 0)) + 1
         if next_successes >= CONSECUTIVE_THRESHOLD:
-            send_telegram(
-                "Helyreállt a Rain Alert szolgáltatás",
-                "Az időjárás-előrejelzés lekérdezése 30 perce (3 egymást követő futás) "
-                "stabilan működik, a Rain Alert szolgáltatás helyreállt.",
-                state,
-            )
-            state["state"] = "OK"
-            state["consecutiveSuccesses"] = 0
-            print("Helyreállás-értesítő Telegram üzenet elküldve.")
-        else:
-            state["consecutiveSuccesses"] = next_successes
+            return True
+        state["consecutiveSuccesses"] = next_successes
     else:
         state["consecutiveSuccesses"] = 0
+    return False
 
 
 def reset_runtime_error_state(state: dict) -> None:
@@ -411,10 +566,11 @@ def handle_runtime_error(state: dict, last_step: str, error_message: str, now_ts
     state["errorHandlerFailures"] = failures
 
     if failures >= CONSECUTIVE_THRESHOLD:
+        safe_err = mask_secret(error_message)
         subject = "Hiba a(z) Rain Alert futása közben"
         body = (
             'A(z) "Rain Alert" munkafolyamat futása hibával leállt.\n\n'
-            f"Hibaüzenet: {error_message}\n"
+            f"Hibaüzenet: {safe_err}\n"
             f"Utolsó lefutott csomópont: {last_step}\n"
             f"Futás azonosítója: {RUN_ID}\n"
             f"Futás megnyitása: {RUN_URL}"
@@ -426,34 +582,57 @@ def handle_runtime_error(state: dict, last_step: str, error_message: str, now_ts
 
 def main() -> None:
     now_local = datetime.now(TIMEZONE)
-    now_ts = time.time()
 
     validate_config()
+    state = load_state()
+
+    status_requested, new_update_id, commands_changed = poll_telegram_commands(state)
+    telegram_failed = False
 
     if not FORCE_RUN and not in_schedule_window(now_local):
+        status_replied = reply_status_if_requested(
+            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        )
+        if commands_changed or status_replied:
+            save_state(state)
         print(f"Időablakon kívül ({now_local.strftime('%H:%M')} Europe/Budapest), kilépés.")
         return
-
-    state = load_state()
 
     try:
         forecast = fetch_forecast()
     except Exception as api_exc:
-        print(f"Open-Meteo API hiba: {api_exc}")
+        safe_api_err = mask_secret(str(api_exc))
+        print(f"Open-Meteo API hiba: {safe_api_err}")
         try:
-            handle_api_failure(state, str(api_exc))
+            handle_api_failure(state, safe_api_err)
         except TelegramSendError as tg_exc:
+            telegram_failed = True
             print(f"Leállás-értesítő Telegram küldése sikertelen: {tg_exc}")
+        reply_status_if_requested(
+            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        )
         save_state(state)
         raise SystemExit(1) from api_exc
 
+    now_ts = time.time()
     current_step = "Analyze Next 2.5 Hours"
     try:
         analysis = analyze_rain(forecast)
         current_step = "Track Success State"
-        handle_api_success(state)
+        should_notify_recovery = handle_api_success(state)
 
-        
+        if should_notify_recovery:
+            current_step = "Send Recovery Telegram"
+            send_telegram(
+                "Helyreállt a Rain Alert szolgáltatás",
+                "Az időjárás-előrejelzés lekérdezése 30 perce (3 egymást követő futás) "
+                "stabilan működik, a Rain Alert szolgáltatás helyreállt.",
+                state,
+            )
+            state["state"] = "OK"
+            state["consecutiveSuccesses"] = 0
+            print("Helyreállás-értesítő Telegram üzenet elküldve.")
+
         critical = analysis["maxPer15min"] >= 0.1 or analysis["totalWindow"] >= 0.2
         if critical:
             last_alert = state.get("lastAlertSentAt")
@@ -481,18 +660,30 @@ def main() -> None:
 
         reset_runtime_error_state(state)
     except TelegramSendError as tg_exc:
+        telegram_failed = True
         print(f"Telegram hiba ({current_step}): {tg_exc}")
+        reply_status_if_requested(
+            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        )
         save_state(state)
         raise SystemExit(1) from tg_exc
     except Exception as exc:
-        print(f"Futási hiba ({current_step}): {exc}")
+        safe_err = mask_secret(str(exc))
+        print(f"Futási hiba ({current_step}): {safe_err}")
         try:
-            handle_runtime_error(state, current_step, str(exc), now_ts)
+            handle_runtime_error(state, current_step, safe_err, now_ts)
         except TelegramSendError as tg_exc:
+            telegram_failed = True
             print(f"Error Handler Telegram küldése sikertelen: {tg_exc}")
+        reply_status_if_requested(
+            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        )
         save_state(state)
         raise SystemExit(1) from exc
 
+    reply_status_if_requested(
+        state, status_requested, new_update_id, telegram_failed=telegram_failed
+    )
     save_state(state)
 
 
