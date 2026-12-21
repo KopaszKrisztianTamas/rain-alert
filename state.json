@@ -9,5 +9,18 @@
   "lastTelegramStatus": "OK",
   "lastTelegramAt": "2026-12-20T19:26:42+01:00",
   "lastTelegramError": null,
-  "lastTelegramUpdateId": 608127522
+  "lastTelegramUpdateId": 608127522,
+  "lastForecastAt": "2026-12-21T09:15:28+01:00",
+  "lastForecast": {
+    "critical": false,
+    "maxPer15min": 0.0,
+    "maxPer15minDesc": "nincs csapadék",
+    "totalWindow": 0.0,
+    "totalWindowDesc": "nincs csapadék",
+    "firstTime": "2026-12-21T09:15",
+    "rainStartTime": null,
+    "rainLevel": 0,
+    "rainCategory": "Nincs riasztási fokozat",
+    "rainAdvice": "Nincs várható csapadék a következő 2,5 órában."
+  }
 }
