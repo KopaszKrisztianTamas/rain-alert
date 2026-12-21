@@ -1,6 +1,8 @@
+import html
 import json
 import math
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -72,8 +74,16 @@ def mask_secret(text: str) -> str:
     return masked
 
 
+def strip_html_tags(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
+
+
 def is_valid_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_valid_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def parse_retry_after_payload(payload: object) -> int | None:
@@ -83,11 +93,7 @@ def parse_retry_after_payload(payload: object) -> int | None:
     if not isinstance(params, dict):
         return None
     retry_after = params.get("retry_after")
-    if (
-        not isinstance(retry_after, bool)
-        and isinstance(retry_after, (int, float))
-        and retry_after > 0
-    ):
+    if is_valid_number(retry_after) and retry_after > 0:
         return min(int(math.ceil(retry_after)), MAX_RETRY_AFTER_SEC)
     return None
 
@@ -121,6 +127,45 @@ def describe_total_window_rain(mm: float) -> str:
     if mm >= 1.0:
         return "mérsékelt, áztató eső"
     return "szemerkélő / gyenge eső"
+
+
+def rain_slot_icon(mm: float) -> str:
+    if mm <= 0.0:
+        return "⬜"
+    if mm >= 3.0:
+        return "⛈️"
+    if mm >= 1.5:
+        return "🌧️"
+    if mm >= 0.3:
+        return "🌦️"
+    return "🟦"
+
+
+def format_iso_short(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(TIMEZONE)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return value
+
+
+def format_epoch_short(value: object) -> str:
+    if not is_valid_number(value):
+        return "—"
+    try:
+        return datetime.fromtimestamp(float(value), tz=TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return "—"
+
+
+def format_api_time_short(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "—"
+    return value.split("T", maxsplit=1)[1][:5] if "T" in value else value
 
 
 def validate_config() -> None:
@@ -193,19 +238,36 @@ def save_state(state: dict) -> None:
     )
 
 
-def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
+def send_telegram(
+    subject: str,
+    body: str,
+    state: dict | None = None,
+    parse_mode: str | None = None,
+) -> None:
     text = f"{subject}\n\n{body}" if subject else body
+    effective_parse_mode = parse_mode
+
     if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
-        text = text[: TELEGRAM_MAX_MESSAGE_LEN - 3] + "..."
+        if effective_parse_mode == "HTML":
+            text = strip_html_tags(text)
+            effective_parse_mode = None
+        if len(text) > TELEGRAM_MAX_MESSAGE_LEN:
+            text = text[: TELEGRAM_MAX_MESSAGE_LEN - 3] + "..."
 
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = json.dumps({
+    body_obj: dict[str, str] = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
-    }).encode("utf-8")
+    }
+    if effective_parse_mode:
+        body_obj["parse_mode"] = effective_parse_mode
+    payload = json.dumps(body_obj).encode("utf-8")
 
     if DRY_RUN:
-        print(f"[DRY_RUN] Telegram üzenet kihagyva (payload: {len(payload)} bájt).\n  Szöveg:\n{text}")
+        print(
+            f"[DRY_RUN] Telegram üzenet kihagyva (parse_mode={effective_parse_mode}, payload: {len(payload)} bájt).\n"
+            f"  Szöveg:\n{text}"
+        )
         return
 
     last_err_text = "ismeretlen hiba"
@@ -294,28 +356,39 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
     raise TelegramSendError(err_text, retryable=retryable, status_code=last_status_code)
 
 
-def is_status_command(text: str) -> bool:
+def send_telegram_html_with_fallback(html_text: str) -> None:
+    """HTML formázású üzenetet küld; 400-as hiba esetén egyszer újrapróbálja sima szövegként."""
+    try:
+        send_telegram("", html_text, state=None, parse_mode="HTML")
+    except TelegramSendError as tg_exc:
+        if tg_exc.status_code == 400:
+            print(f"HTML küldés 400-as hibával elbukott ({tg_exc}), újrapróbálás sima szövegként...")
+            send_telegram("", strip_html_tags(html_text), state=None, parse_mode=None)
+            return
+        raise
+
+
+def matches_bot_command(text: str, cmd: str) -> bool:
     raw = text.strip().lower()
-    if raw in ("status", "/status"):
+    if raw in (cmd, f"/{cmd}"):
         return True
-    if raw.startswith("/status@"):
+    prefix = f"/{cmd}@"
+    if raw.startswith(prefix):
         parts = raw.split("@", maxsplit=1)
         return len(parts) == 2 and bool(parts[1]) and not any(ch.isspace() for ch in parts[1])
     return False
 
 
-def poll_telegram_commands(state: dict) -> tuple[bool, int | None, bool]:
+def poll_telegram_commands(state: dict) -> tuple[bool, bool, int | None, bool]:
     """Lekéri az új Telegram üzeneteket.
 
-    Visszaad: (status_requested, max_update_id, state_changed).
-    Ha nincs 'status' kérés, az update_id rögtön frissül; 'status' kérés esetén
-    csak sikeres válaszadás vagy 400/404 hiba után léptetjük.
+    Visszaad: (status_requested, forecast_requested, new_update_id, state_changed).
     """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        return False, None, False
+        return False, False, None, False
     if DRY_RUN:
         print("[DRY_RUN] Telegram getUpdates ellenőrzés kihagyva.")
-        return False, None, False
+        return False, False, None, False
 
     params: dict[str, str | int] = {
         "timeout": 0,
@@ -332,17 +405,18 @@ def poll_telegram_commands(state: dict) -> tuple[bool, int | None, bool]:
             data = json.loads(resp.read().decode("utf-8"))
         if not isinstance(data, dict) or not data.get("ok"):
             print(f"Telegram getUpdates API hiba: {mask_secret(str(data))}")
-            return False, None, False
+            return False, False, None, False
     except Exception as exc:
         print(f"Telegram getUpdates hiba (nem végzetes): {mask_secret(str(exc))}")
-        return False, None, False
+        return False, False, None, False
 
     updates = data.get("result") or []
     if not updates:
-        return False, None, False
+        return False, False, None, False
 
     max_update_id = last_update_id if is_valid_int(last_update_id) else -1
     status_requested = False
+    forecast_requested = False
 
     for upd in updates:
         upd_id = upd.get("update_id")
@@ -354,53 +428,226 @@ def poll_telegram_commands(state: dict) -> tuple[bool, int | None, bool]:
         if str(chat.get("id", "")) != str(TELEGRAM_CHAT_ID):
             continue
 
-        if is_status_command(msg.get("text") or ""):
+        msg_text = msg.get("text") or ""
+        if matches_bot_command(msg_text, "status"):
             status_requested = True
+        if matches_bot_command(msg_text, "forecast"):
+            forecast_requested = True
 
     new_update_id = max_update_id if max_update_id >= 0 and max_update_id != last_update_id else None
-    if not status_requested and new_update_id is not None:
+    if not status_requested and not forecast_requested and new_update_id is not None:
         state["lastTelegramUpdateId"] = new_update_id
-        return False, new_update_id, True
+        return False, False, new_update_id, True
 
-    return status_requested, new_update_id, False
+    return status_requested, forecast_requested, new_update_id, False
 
 
-def reply_status_if_requested(
+def build_status_report_html(state: dict, now_ts: float) -> str:
+    sys_ok = state.get("state", "OK") == "OK" and state.get("errorHandlerState", "OK") == "OK"
+    overall_badge = "🟢 <b>RENDSZER OK</b>" if sys_ok else "🔴 <b>HIBAÁLLAPOT</b>"
+
+    lines = [
+        "📊 <b>Rain Alert – Státuszjelentés</b>",
+        f"Állapot: {overall_badge}",
+        f"Lekérve: <code>{html.escape(datetime.fromtimestamp(now_ts, tz=TIMEZONE).strftime('%Y-%m-%d %H:%M:%S'))}</code>",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "🌤 <b>Legutóbbi előrejelzés (Open-Meteo)</b>",
+    ]
+
+    last_fc = state.get("lastForecast")
+    last_fc_at = state.get("lastForecastAt")
+    if isinstance(last_fc, dict):
+        is_crit = bool(last_fc.get("critical"))
+        total_w = float(last_fc.get("totalWindow", 0.0) or 0.0)
+        max_15 = float(last_fc.get("maxPer15min", 0.0) or 0.0)
+        if is_crit:
+            fc_badge = "🌧️ <b>RIASZTÁSI KÜSZÖB FELETT</b>"
+        elif total_w > 0.0 or max_15 > 0.0:
+            fc_badge = "🌦️ <b>Küszöb alatti szitálás</b>"
+        else:
+            fc_badge = "☀️ <b>Száraz, nincs csapadék</b>"
+
+        rain_start = last_fc.get("rainStartTime")
+        start_txt = format_api_time_short(rain_start) if rain_start else "nem várható"
+
+        lines.extend([
+            f"• Frissítve: <code>{html.escape(format_iso_short(last_fc_at))}</code>",
+            f"• Helyzet: {fc_badge}",
+            f"• 2,5 órás összesen: <b>{total_w:.2f} mm</b> ({html.escape(str(last_fc.get('totalWindowDesc', '—')))})",
+            f"• 15 perces csúcs: <b>{max_15:.2f} mm</b> ({html.escape(str(last_fc.get('maxPer15minDesc', '—')))})",
+            f"• Várható kezdet: <code>{html.escape(start_txt)}</code>",
+            f"• Kategória: {html.escape(str(last_fc.get('rainCategory', '—')))}",
+            f"• Megjegyzés: <i>{html.escape(str(last_fc.get('rainAdvice', '—')))}</i>",
+        ])
+    else:
+        lines.append("• Még nincs elmentett előrejelzés.")
+
+    last_alert = state.get("lastAlertSentAt")
+    if is_valid_number(last_alert):
+        elapsed = max(0.0, now_ts - float(last_alert))
+        if elapsed < ONE_HOUR_SEC:
+            rem_min = int(math.ceil((ONE_HOUR_SEC - elapsed) / 60))
+            cooldown_txt = f"⏳ aktív ({rem_min} perc hátra)"
+        else:
+            cooldown_txt = "✅ lejárt (küldhet újat)"
+        last_alert_txt = format_epoch_short(last_alert)
+    else:
+        last_alert_txt = "még nem volt"
+        cooldown_txt = "✅ kész"
+
+    tg_status = state.get("lastTelegramStatus") or "—"
+    tg_icon = "🟢" if tg_status == "OK" else ("🔴" if tg_status == "ERROR" else "⚪")
+    tg_err = state.get("lastTelegramError")
+
+    api_state = state.get("state", "OK")
+    api_icon = "🟢" if api_state == "OK" else "🔴"
+    eh_state = state.get("errorHandlerState", "OK")
+    eh_icon = "🟢" if eh_state == "OK" else "🔴"
+
+    lines.extend([
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "🔔 <b>Riasztás & Cooldown</b>",
+        f"• Utolsó esőriasztás: <code>{html.escape(last_alert_txt)}</code>",
+        f"• 1 órás cooldown: {cooldown_txt}",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "🛠️ <b>Diagnosztika</b>",
+        f"• Open-Meteo API: {api_icon} <b>{html.escape(str(api_state))}</b> "
+        f"(hiba: {state.get('consecutiveFailures', 0)}, ok: {state.get('consecutiveSuccesses', 0)})",
+        f"• Error Handler: {eh_icon} <b>{html.escape(str(eh_state))}</b> "
+        f"(hiba: {state.get('errorHandlerFailures', 0)})",
+        f"• Utolsó riasztási TG: {tg_icon} <b>{html.escape(str(tg_status))}</b> "
+        f"(<code>{html.escape(format_iso_short(state.get('lastTelegramAt')))}</code>)",
+    ])
+    if tg_err:
+        short_err = str(tg_err)[:300] + ("..." if len(str(tg_err)) > 300 else "")
+        lines.append(f"• Utolsó TG hiba: <code>{html.escape(short_err)}</code>")
+
+    return "\n".join(lines)
+
+
+def build_forecast_report_html(
+    analysis: dict,
+    series: list[tuple[str, float]],
+    fetched_at_iso: str,
+    on_demand_outside_window: bool = False,
+) -> str:
+    is_crit = bool(analysis["critical"])
+    total_w = float(analysis["totalWindow"])
+    max_15 = float(analysis["maxPer15min"])
+
+    if is_crit:
+        banner = f"🌧️ <b>{html.escape(analysis['rainCategory'])}</b>"
+    elif total_w > 0.0 or max_15 > 0.0:
+        banner = "🌦️ <b>Minimális, küszöb alatti csapadék</b>"
+    else:
+        banner = "☀️ <b>Száraz, nem várható eső</b>"
+
+    rain_start = analysis["rainStartTime"]
+    start_txt = format_api_time_short(rain_start) if rain_start else "nem várható"
+
+    lines = [
+        "📡 <b>Rain Alert – Aktuális előrejelzés (Open-Meteo)</b>",
+        f"Friss lekérés: <code>{html.escape(format_iso_short(fetched_at_iso))}</code>",
+    ]
+    if on_demand_outside_window:
+        lines.append("<i>(Riasztási időablakon kívüli, azonnali kérés)</i>")
+
+    lines.extend([
+        "",
+        banner,
+        f"<i>{html.escape(analysis['rainAdvice'])}</i>",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        f"• 2,5 órás összesen: <b>{total_w:.2f} mm</b> ({html.escape(analysis['totalWindowDesc'])})",
+        f"• 15 perces csúcs: <b>{max_15:.2f} mm</b> ({html.escape(analysis['maxPer15minDesc'])})",
+        f"• Várható esőkezdet: <code>{html.escape(start_txt)}</code>",
+        "",
+        "🕒 <b>15 perces bontás (következő 2,5 óra):</b>",
+    ])
+
+    timeline_lines = []
+    for t_iso, val in series:
+        hhmm = format_api_time_short(t_iso)
+        icon = rain_slot_icon(val)
+        timeline_lines.append(f"{icon} {hhmm}  {val:.2f} mm")
+    lines.append("<pre>" + html.escape("\n".join(timeline_lines)) + "</pre>")
+
+    return "\n".join(lines)
+
+
+def send_command_replies(
     state: dict,
     status_requested: bool,
+    forecast_requested: bool,
     new_update_id: int | None,
+    now_ts: float,
     telegram_failed: bool = False,
+    fresh_analysis: dict | None = None,
+    fresh_series: list[tuple[str, float]] | None = None,
+    fresh_fetched_at: str | None = None,
+    outside_window: bool = False,
 ) -> bool:
-    """Visszaküldi a friss state.json tartalmát anélkül, hogy felülírná a riasztási státuszmezőket."""
-    if not status_requested:
+    """Elküldi a kért status és/vagy forecast válaszokat a riasztási státuszmezők felülírása nélkül."""
+    if not status_requested and not forecast_requested:
         return False
     if telegram_failed:
-        print("Status válasz kihagyva: ebben a futásban már elbukott egy Telegram küldés.")
+        print("Parancsválasz kihagyva: ebben a futásban már elbukott egy Telegram küldés.")
         return False
 
-    preview_state = dict(state)
-    if new_update_id is not None:
-        preview_state["lastTelegramUpdateId"] = new_update_id
+    any_retryable_fail = False
 
-    snapshot = json.dumps(preview_state, ensure_ascii=False, indent=2)
-    try:
-        # Szándékosan state=None: a status válasz ne írja felül a lastTelegramStatus / lastTelegramError mezőket.
-        send_telegram("Jelenlegi state.json állapot", snapshot, state=None)
-        print("Status válasz elküldve Telegramon.")
-        if new_update_id is not None:
-            state["lastTelegramUpdateId"] = new_update_id
-            return True
-        return False
-    except TelegramSendError as tg_exc:
-        if tg_exc.status_code in STATUS_DROP_HTTP_CODES and new_update_id is not None:
-            print(
-                f"Status válasz végleges kéréshibával elbukott ({tg_exc}); "
-                "update_id léptetve, hogy ne ragadjon be a parancs."
+    if status_requested:
+        report_html = build_status_report_html(state, now_ts)
+        try:
+            send_telegram_html_with_fallback(report_html)
+            print("Status válasz elküldve Telegramon.")
+        except TelegramSendError as tg_exc:
+            if tg_exc.status_code in STATUS_DROP_HTTP_CODES:
+                print(f"Status válasz végleges kéréshibával elbukott ({tg_exc}).")
+            else:
+                any_retryable_fail = True
+                print(f"Status válasz küldése sikertelen (átmeneti hiba, többi válasz kihagyva): {tg_exc}")
+
+    if forecast_requested and not any_retryable_fail:
+        if fresh_analysis is not None and fresh_series is not None and fresh_fetched_at is not None:
+            fc_html = build_forecast_report_html(
+                fresh_analysis,
+                fresh_series,
+                fresh_fetched_at,
+                on_demand_outside_window=outside_window,
             )
-            state["lastTelegramUpdateId"] = new_update_id
-            return True
-        print(f"Status válasz küldése sikertelen (következő futáskor újrapróbáljuk): {tg_exc}")
-        return False
+            try:
+                send_telegram_html_with_fallback(fc_html)
+                print("Forecast válasz elküldve Telegramon.")
+            except TelegramSendError as tg_exc:
+                if tg_exc.status_code in STATUS_DROP_HTTP_CODES:
+                    print(f"Forecast válasz végleges kéréshibával elbukott ({tg_exc}).")
+                else:
+                    any_retryable_fail = True
+                    print(f"Forecast válasz küldése sikertelen: {tg_exc}")
+        else:
+            msg = (
+                "⚠️ <b>Rain Alert – Előrejelzés nem elérhető</b>\n\n"
+                "Az Open-Meteo API lekérdezése ebben a futásban nem sikerült. "
+                "A legutóbbi sikeres adatot a <code>status</code> paranccsal tudod megnézni."
+            )
+            try:
+                send_telegram_html_with_fallback(msg)
+                print("Forecast hibaüzenet elküldve Telegramon.")
+            except TelegramSendError as tg_exc:
+                if tg_exc.status_code in STATUS_DROP_HTTP_CODES:
+                    print(f"Forecast hibaüzenet végleges kéréshibával elbukott ({tg_exc}).")
+                else:
+                    any_retryable_fail = True
+                    print(f"Forecast hibaüzenet küldése sikertelen: {tg_exc}")
+
+    if new_update_id is not None and not any_retryable_fail:
+        state["lastTelegramUpdateId"] = new_update_id
+        return True
+    return False
 
 
 def fetch_forecast() -> dict:
@@ -418,9 +665,12 @@ def fetch_forecast() -> dict:
     for attempt in range(1, MAX_TRIES + 1):
         attempts_used = attempt
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.10"})
+            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/3.1"})
             with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise RuntimeError("Az Open-Meteo válasz nem JSON objektum.")
+                return data
         except urllib.error.HTTPError as http_exc:
             last_err = f"HTTP {http_exc.code} {http_exc.reason}"
             if http_exc.code in NON_RETRYABLE_HTTP_CODES:
@@ -437,7 +687,7 @@ def fetch_forecast() -> dict:
     )
 
 
-def analyze_rain(data: dict) -> dict:
+def analyze_rain(data: dict) -> tuple[dict, list[tuple[str, float]]]:
     minutely = data.get("minutely_15") or {}
     raw_precip = minutely.get("precipitation") or []
     times = minutely.get("time") or []
@@ -451,7 +701,7 @@ def analyze_rain(data: dict) -> dict:
             f"times={len(times)}, precipitation={len(raw_precip)}."
         )
 
-    valid_pairs = []
+    valid_pairs: list[tuple[str, float]] = []
     for t, p in zip(times, raw_precip):
         if p is None:
             continue
@@ -463,22 +713,25 @@ def analyze_rain(data: dict) -> dict:
         raise RuntimeError("Az Open-Meteo válasz nem tartalmaz érvényes csapadékadatot.")
 
     first_time = valid_pairs[0][0]
-    rain_start_time = next(
-        (t for t, val in valid_pairs if val >= 0.1),
-        next((t for t, val in valid_pairs if val > 0.0), None),
-    )
     precip = [val for _, val in valid_pairs]
 
     max_per_15min = max(precip)
     total_raw = sum(precip)
     total_window = round_half_up(total_raw, 2)
     total_for_level = round_half_up(total_raw, 1)
-    critical = max_per_15min >= 0.1 or total_window >= 0.2
+    critical = max_per_15min >= 0.02 or total_window >= 0.2
+
+    rain_start_time = next(
+        (t for t, val in valid_pairs if val >= 0.02),
+        next((t for t, val in valid_pairs if val > 0.0), None),
+    )
+    if total_window <= 0.0 and max_per_15min <= 0.0:
+        rain_start_time = None
 
     if not critical:
         level = 0
         category = "Nincs riasztási fokozat"
-        if total_raw > 0.0:
+        if total_window > 0.0 or max_per_15min > 0.0:
             advice = "Csak minimális, riasztási küszöb alatti csapadék várható."
         else:
             advice = "Nincs várható csapadék a következő 2,5 órában."
@@ -504,7 +757,7 @@ def analyze_rain(data: dict) -> dict:
             "indulj el futni azonnal mert később már csak ENYHE esőben lehet!"
         )
 
-    return {
+    analysis = {
         "critical": critical,
         "maxPer15min": max_per_15min,
         "maxPer15minDesc": describe_15min_rain(max_per_15min),
@@ -516,6 +769,7 @@ def analyze_rain(data: dict) -> dict:
         "rainCategory": category,
         "rainAdvice": advice,
     }
+    return analysis, valid_pairs
 
 
 def in_schedule_window(now_local: datetime) -> bool:
@@ -525,11 +779,7 @@ def in_schedule_window(now_local: datetime) -> bool:
 
 
 def handle_api_failure(state: dict, error_message: str) -> None:
-    """API-hiba ág: ERROR állapotban már nem küld új értesítést.
-
-    A consecutiveFailures szándékosan számolja a valós kiesett futásokat, amíg nem vált át ERROR-ba,
-    így késleltetett Telegram-értesítéskor a tényleges kimaradást jeleníti meg.
-    """
+    """API-hiba ág: ERROR állapotban már nem küld új értesítést."""
     state["consecutiveSuccesses"] = 0
     if state.get("state", "OK") == "ERROR":
         return
@@ -572,7 +822,7 @@ def reset_runtime_error_state(state: dict) -> None:
 def handle_runtime_error(state: dict, last_step: str, error_message: str, now_ts: float) -> None:
     """Error Handler ág: ERROR állapotban egy óráig nem küld újabb üzenetet, utána emlékeztetőként újraaktiválódik."""
     last_err = state.get("lastErrorAt")
-    if last_err and (now_ts - last_err) > ONE_HOUR_SEC:
+    if is_valid_number(last_err) and (now_ts - float(last_err)) > ONE_HOUR_SEC:
         state["errorHandlerState"] = "OK"
         state["errorHandlerFailures"] = 0
 
@@ -604,14 +854,37 @@ def main() -> None:
     validate_config()
     state = load_state()
 
-    status_requested, new_update_id, commands_changed = poll_telegram_commands(state)
+    status_requested, forecast_requested, new_update_id, commands_changed = poll_telegram_commands(state)
     telegram_failed = False
 
+    # Riasztási időablakon kívül: csak akkor kérdezünk le időjárást, ha 'forecast' parancs érkezett.
     if not FORCE_RUN and not in_schedule_window(now_local):
-        status_replied = reply_status_if_requested(
-            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        fresh_analysis = None
+        fresh_series = None
+        fresh_fetched_at = None
+        if forecast_requested:
+            try:
+                forecast = fetch_forecast()
+                fresh_analysis, fresh_series = analyze_rain(forecast)
+                fresh_fetched_at = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+                state["lastForecastAt"] = fresh_fetched_at
+                state["lastForecast"] = dict(fresh_analysis)
+            except Exception as api_exc:
+                print(f"Időablakon kívüli forecast lekérdezés sikertelen: {mask_secret(str(api_exc))}")
+
+        replied = send_command_replies(
+            state,
+            status_requested=status_requested,
+            forecast_requested=forecast_requested,
+            new_update_id=new_update_id,
+            now_ts=time.time(),
+            telegram_failed=telegram_failed,
+            fresh_analysis=fresh_analysis,
+            fresh_series=fresh_series,
+            fresh_fetched_at=fresh_fetched_at,
+            outside_window=True,
         )
-        if commands_changed or status_replied:
+        if commands_changed or replied or fresh_analysis is not None:
             save_state(state)
         print(f"Időablakon kívül ({now_local.strftime('%H:%M')} Europe/Budapest), kilépés.")
         return
@@ -626,19 +899,27 @@ def main() -> None:
         except TelegramSendError as tg_exc:
             telegram_failed = True
             print(f"Leállás-értesítő Telegram küldése sikertelen: {tg_exc}")
-        reply_status_if_requested(
-            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        send_command_replies(
+            state,
+            status_requested=status_requested,
+            forecast_requested=forecast_requested,
+            new_update_id=new_update_id,
+            now_ts=time.time(),
+            telegram_failed=telegram_failed,
         )
         save_state(state)
         raise SystemExit(1) from api_exc
 
     now_ts = time.time()
+    fetched_at_iso = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+    fresh_analysis: dict | None = None
+    fresh_series: list[tuple[str, float]] | None = None
     current_step = "Analyze Next 2.5 Hours"
     try:
-        analysis = analyze_rain(forecast)
-        critical = analysis["critical"]
-        state["lastForecastAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
-        state["lastForecast"] = dict(analysis)
+        fresh_analysis, fresh_series = analyze_rain(forecast)
+        critical = fresh_analysis["critical"]
+        state["lastForecastAt"] = fetched_at_iso
+        state["lastForecast"] = dict(fresh_analysis)
 
         current_step = "Track Success State"
         should_notify_recovery = handle_api_success(state)
@@ -657,16 +938,16 @@ def main() -> None:
 
         if critical:
             last_alert = state.get("lastAlertSentAt")
-            if not last_alert or (now_ts - last_alert) >= ONE_HOUR_SEC:
+            if not is_valid_number(last_alert) or (now_ts - float(last_alert)) >= ONE_HOUR_SEC:
                 current_step = "Send Rain Alert Telegram"
-                subject = f"Esőriasztás [{analysis['rainCategory']}]"
-                rain_start = analysis["rainStartTime"] or analysis["firstTime"]
+                subject = f"Esőriasztás [{fresh_analysis['rainCategory']}]"
+                rain_start = fresh_analysis["rainStartTime"] or fresh_analysis["firstTime"]
                 body = (
-                    f"{analysis['rainAdvice']}\n\n"
-                    f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm "
-                    f"({analysis['totalWindowDesc']})\n"
-                    f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm "
-                    f"({analysis['maxPer15minDesc']})\n"
+                    f"{fresh_analysis['rainAdvice']}\n\n"
+                    f"Várható összmennyiség (következő 2,5 óra): {fresh_analysis['totalWindow']} mm "
+                    f"({fresh_analysis['totalWindowDesc']})\n"
+                    f"15 perces csúcsintenzitás: {fresh_analysis['maxPer15min']} mm "
+                    f"({fresh_analysis['maxPer15minDesc']})\n"
                     f"Várható esőkezdet: {rain_start}"
                 )
                 send_telegram(subject, body, state)
@@ -676,16 +957,24 @@ def main() -> None:
                 print("Kritikus eső várható, de 1 órán belül már ment ki riasztás.")
         else:
             print(
-                f"Nincs kritikus eső (max={analysis['maxPer15min']} mm, "
-                f"total={analysis['totalWindow']} mm)."
+                f"Nincs kritikus eső (max={fresh_analysis['maxPer15min']} mm, "
+                f"total={fresh_analysis['totalWindow']} mm)."
             )
 
         reset_runtime_error_state(state)
     except TelegramSendError as tg_exc:
         telegram_failed = True
         print(f"Telegram hiba ({current_step}): {tg_exc}")
-        reply_status_if_requested(
-            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        send_command_replies(
+            state,
+            status_requested=status_requested,
+            forecast_requested=forecast_requested,
+            new_update_id=new_update_id,
+            now_ts=now_ts,
+            telegram_failed=telegram_failed,
+            fresh_analysis=fresh_analysis,
+            fresh_series=fresh_series,
+            fresh_fetched_at=fetched_at_iso,
         )
         save_state(state)
         raise SystemExit(1) from tg_exc
@@ -697,14 +986,30 @@ def main() -> None:
         except TelegramSendError as tg_exc:
             telegram_failed = True
             print(f"Error Handler Telegram küldése sikertelen: {tg_exc}")
-        reply_status_if_requested(
-            state, status_requested, new_update_id, telegram_failed=telegram_failed
+        send_command_replies(
+            state,
+            status_requested=status_requested,
+            forecast_requested=forecast_requested,
+            new_update_id=new_update_id,
+            now_ts=now_ts,
+            telegram_failed=telegram_failed,
+            fresh_analysis=fresh_analysis,
+            fresh_series=fresh_series,
+            fresh_fetched_at=fetched_at_iso,
         )
         save_state(state)
         raise SystemExit(1) from exc
 
-    reply_status_if_requested(
-        state, status_requested, new_update_id, telegram_failed=telegram_failed
+    send_command_replies(
+        state,
+        status_requested=status_requested,
+        forecast_requested=forecast_requested,
+        new_update_id=new_update_id,
+        now_ts=now_ts,
+        telegram_failed=telegram_failed,
+        fresh_analysis=fresh_analysis,
+        fresh_series=fresh_series,
+        fresh_fetched_at=fetched_at_iso,
     )
     save_state(state)
 
