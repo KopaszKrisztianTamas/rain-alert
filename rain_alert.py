@@ -503,7 +503,7 @@ def analyze_rain(data: dict) -> dict:
 def in_schedule_window(now_local: datetime) -> bool:
     """Budapest idő szerint 09:58–18:15 (óraeltolódás és indulási késés elleni ráhagyással)."""
     minutes_since_midnight = now_local.hour * 60 + now_local.minute
-    return (9 * 60 + 58) <= minutes_since_midnight <= (18 * 60 + 15)
+    return (8 * 60 + 58) <= minutes_since_midnight <= (18 * 60 + 15)
 
 
 def handle_api_failure(state: dict, error_message: str) -> None:
