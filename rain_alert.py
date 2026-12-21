@@ -100,6 +100,8 @@ def parse_retry_after(error_body: str) -> int | None:
 
 
 def describe_15min_rain(mm: float) -> str:
+    if mm <= 0.0:
+        return "nincs csapadék"
     if mm >= 3.0:
         return "felhőszakadás / viharos eső"
     if mm >= 1.5:
@@ -110,6 +112,8 @@ def describe_15min_rain(mm: float) -> str:
 
 
 def describe_total_window_rain(mm: float) -> str:
+    if mm <= 0.0:
+        return "nincs csapadék"
     if mm >= 12.0:
         return "felhőszakadás / viharos eső"
     if mm >= 6.0:
@@ -161,6 +165,8 @@ def default_state() -> dict:
         "lastTelegramAt": None,
         "lastTelegramError": None,
         "lastTelegramUpdateId": None,
+        "lastForecastAt": None,
+        "lastForecast": None,
     }
 
 
@@ -220,6 +226,8 @@ def send_telegram(subject: str, body: str, state: dict | None = None) -> None:
             )
             with urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(resp_data, dict):
+                    raise RuntimeError("A Telegram válasz nem JSON objektum.")
                 if not resp_data.get("ok"):
                     raw_code = resp_data.get("error_code")
                     if is_valid_int(raw_code):
@@ -322,7 +330,7 @@ def poll_telegram_commands(state: dict) -> tuple[bool, int | None, bool]:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        if not data.get("ok"):
+        if not isinstance(data, dict) or not data.get("ok"):
             print(f"Telegram getUpdates API hiba: {mask_secret(str(data))}")
             return False, None, False
     except Exception as exc:
@@ -410,7 +418,7 @@ def fetch_forecast() -> dict:
     for attempt in range(1, MAX_TRIES + 1):
         attempts_used = attempt
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.7"})
+            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/2.10"})
             with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as http_exc:
@@ -457,7 +465,7 @@ def analyze_rain(data: dict) -> dict:
     first_time = valid_pairs[0][0]
     rain_start_time = next(
         (t for t, val in valid_pairs if val >= 0.1),
-        next((t for t, val in valid_pairs if val > 0.0), first_time),
+        next((t for t, val in valid_pairs if val > 0.0), None),
     )
     precip = [val for _, val in valid_pairs]
 
@@ -465,8 +473,16 @@ def analyze_rain(data: dict) -> dict:
     total_raw = sum(precip)
     total_window = round_half_up(total_raw, 2)
     total_for_level = round_half_up(total_raw, 1)
+    critical = max_per_15min >= 0.1 or total_window >= 0.2
 
-    if max_per_15min >= 3 or total_for_level >= 12:
+    if not critical:
+        level = 0
+        category = "Nincs riasztási fokozat"
+        if total_raw > 0.0:
+            advice = "Csak minimális, riasztási küszöb alatti csapadék várható."
+        else:
+            advice = "Nincs várható csapadék a következő 2,5 órában."
+    elif max_per_15min >= 3 or total_for_level >= 12:
         level = 3
         category = "3. fokozat - Felhőszakadás / viharos eső"
         advice = (
@@ -489,9 +505,11 @@ def analyze_rain(data: dict) -> dict:
         )
 
     return {
+        "critical": critical,
         "maxPer15min": max_per_15min,
+        "maxPer15minDesc": describe_15min_rain(max_per_15min),
         "totalWindow": total_window,
-        "totalForLevel": total_for_level,
+        "totalWindowDesc": describe_total_window_rain(total_window),
         "firstTime": first_time,
         "rainStartTime": rain_start_time,
         "rainLevel": level,
@@ -501,7 +519,7 @@ def analyze_rain(data: dict) -> dict:
 
 
 def in_schedule_window(now_local: datetime) -> bool:
-    """Budapest idő szerint 09:58–18:15 (óraeltolódás és indulási késés elleni ráhagyással)."""
+    """Budapest idő szerint 08:58–18:15 (óraeltolódás és indulási késés elleni ráhagyással)."""
     minutes_since_midnight = now_local.hour * 60 + now_local.minute
     return (8 * 60 + 58) <= minutes_since_midnight <= (18 * 60 + 15)
 
@@ -618,6 +636,10 @@ def main() -> None:
     current_step = "Analyze Next 2.5 Hours"
     try:
         analysis = analyze_rain(forecast)
+        critical = analysis["critical"]
+        state["lastForecastAt"] = datetime.now(TIMEZONE).isoformat(timespec="seconds")
+        state["lastForecast"] = dict(analysis)
+
         current_step = "Track Success State"
         should_notify_recovery = handle_api_success(state)
 
@@ -633,19 +655,19 @@ def main() -> None:
             state["consecutiveSuccesses"] = 0
             print("Helyreállás-értesítő Telegram üzenet elküldve.")
 
-        critical = analysis["maxPer15min"] >= 0.1 or analysis["totalWindow"] >= 0.2
         if critical:
             last_alert = state.get("lastAlertSentAt")
             if not last_alert or (now_ts - last_alert) >= ONE_HOUR_SEC:
                 current_step = "Send Rain Alert Telegram"
                 subject = f"Esőriasztás [{analysis['rainCategory']}]"
+                rain_start = analysis["rainStartTime"] or analysis["firstTime"]
                 body = (
                     f"{analysis['rainAdvice']}\n\n"
                     f"Várható összmennyiség (következő 2,5 óra): {analysis['totalWindow']} mm "
-                    f"({describe_total_window_rain(analysis['totalForLevel'])})\n"
+                    f"({analysis['totalWindowDesc']})\n"
                     f"15 perces csúcsintenzitás: {analysis['maxPer15min']} mm "
-                    f"({describe_15min_rain(analysis['maxPer15min'])})\n"
-                    f"Várható esőkezdet: {analysis['rainStartTime']}"
+                    f"({analysis['maxPer15minDesc']})\n"
+                    f"Várható esőkezdet: {rain_start}"
                 )
                 send_telegram(subject, body, state)
                 state["lastAlertSentAt"] = now_ts
