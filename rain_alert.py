@@ -48,6 +48,9 @@ RUN_URL = (
 LEGACY_STATE_KEYS = ("lastEmailStatus", "lastEmailAt", "lastEmailError")
 NON_RETRYABLE_HTTP_CODES = {400, 401, 403, 404}
 STATUS_DROP_HTTP_CODES = {400, 404}
+HTML_PARSE_ERROR_HINTS = ("parse entities", "can't parse")
+
+RAIN_MATRIX_LEGEND = "⬜ 0  ▫️ <0.02  🟦 0.02–0.29  🌦️ 0.3–1.49  🌧️ 1.5–2.99  ⛈️ ≥3.0 mm"
 
 
 class TelegramSendError(RuntimeError):
@@ -84,6 +87,16 @@ def is_valid_int(value: object) -> bool:
 
 def is_valid_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+    if is_valid_number(value):
+        return float(value)
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+        return parsed if math.isfinite(parsed) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def parse_retry_after_payload(payload: object) -> int | None:
@@ -138,7 +151,31 @@ def rain_slot_icon(mm: float) -> str:
         return "🌧️"
     if mm >= 0.3:
         return "🌦️"
-    return "🟦"
+    if mm >= 0.02:
+        return "🟦"
+    return "▫️"
+
+
+def alert_level_icon(level: int) -> str:
+    if level >= 3:
+        return "⛈️"
+    if level == 2:
+        return "🌧️"
+    if level == 1:
+        return "🌦️"
+    return "☀️"
+
+
+def format_rain_matrix(series: list[tuple[str, float]]) -> str:
+    """Egyoszlopos, időrendi 15 perces csapadékmátrix (emoji a sor végén a biztos igazításért)."""
+    if not series:
+        return "—"
+    rows = []
+    for t_iso, val in series:
+        hhmm = format_api_time_short(t_iso)
+        display_val = round_half_up(val, 2)
+        rows.append(f"{hhmm}  {display_val:5.2f} mm  {rain_slot_icon(display_val)}")
+    return "\n".join(rows)
 
 
 def format_iso_short(value: object) -> str:
@@ -356,14 +393,19 @@ def send_telegram(
     raise TelegramSendError(err_text, retryable=retryable, status_code=last_status_code)
 
 
-def send_telegram_html_with_fallback(html_text: str) -> None:
-    """HTML formázású üzenetet küld; 400-as hiba esetén egyszer újrapróbálja sima szövegként."""
+def is_html_parse_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(hint in lowered for hint in HTML_PARSE_ERROR_HINTS)
+
+
+def send_telegram_html_with_fallback(html_text: str, state: dict | None = None) -> None:
+    """HTML formázású üzenetet küld; HTML-entitás 400-as hiba esetén újrapróbálja sima szövegként."""
     try:
-        send_telegram("", html_text, state=None, parse_mode="HTML")
+        send_telegram("", html_text, state=state, parse_mode="HTML")
     except TelegramSendError as tg_exc:
-        if tg_exc.status_code == 400:
-            print(f"HTML küldés 400-as hibával elbukott ({tg_exc}), újrapróbálás sima szövegként...")
-            send_telegram("", strip_html_tags(html_text), state=None, parse_mode=None)
+        if tg_exc.status_code == 400 and is_html_parse_error(str(tg_exc)):
+            print(f"HTML formázási hiba ({tg_exc}), újrapróbálás sima szövegként...")
+            send_telegram("", strip_html_tags(html_text), state=state, parse_mode=None)
             return
         raise
 
@@ -442,6 +484,41 @@ def poll_telegram_commands(state: dict) -> tuple[bool, bool, int | None, bool]:
     return status_requested, forecast_requested, new_update_id, False
 
 
+def build_alert_report_html(
+    analysis: dict,
+    series: list[tuple[str, float]],
+    fetched_at_iso: str,
+) -> str:
+    total_w = float(analysis["totalWindow"])
+    max_15 = float(analysis["maxPer15min"])
+    level = int(analysis.get("rainLevel", 1))
+    level_icon = alert_level_icon(level)
+    rain_start = analysis["rainStartTime"] or analysis["firstTime"]
+    start_txt = format_api_time_short(rain_start)
+
+    lines = [
+        "🚨 <b>Rain Alert – Esőriasztás</b>",
+        f"{level_icon} <b>{html.escape(analysis['rainCategory'])}</b>",
+        f"Frissítve: <code>{html.escape(format_iso_short(fetched_at_iso))}</code>",
+        "",
+        f"<i>{html.escape(analysis['rainAdvice'])}</i>",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "📌 <b>Összefoglaló</b>",
+        f"• 2,5 órás összesen: <b>{total_w:.2f} mm</b> ({html.escape(analysis['totalWindowDesc'])})",
+        f"• 15 perces csúcs: <b>{max_15:.2f} mm</b> ({html.escape(analysis['maxPer15minDesc'])})",
+        f"• Várható esőkezdet: <code>{html.escape(start_txt)}</code>",
+        "",
+        "━━━━━━━━━━━━━━━━━━",
+        "🕒 <b>15 perces esőmátrix (következő 2,5 óra)</b>",
+        "<pre>" + html.escape(format_rain_matrix(series)) + "</pre>",
+        f"<i>{html.escape(RAIN_MATRIX_LEGEND)}</i>",
+        "",
+        "⏳ <i>Következő riasztás legkorábban 1 óra múlva.</i>",
+    ]
+    return "\n".join(lines)
+
+
 def build_status_report_html(state: dict, now_ts: float) -> str:
     sys_ok = state.get("state", "OK") == "OK" and state.get("errorHandlerState", "OK") == "OK"
     overall_badge = "🟢 <b>RENDSZER OK</b>" if sys_ok else "🔴 <b>HIBAÁLLAPOT</b>"
@@ -459,11 +536,11 @@ def build_status_report_html(state: dict, now_ts: float) -> str:
     last_fc_at = state.get("lastForecastAt")
     if isinstance(last_fc, dict):
         is_crit = bool(last_fc.get("critical"))
-        total_w = float(last_fc.get("totalWindow", 0.0) or 0.0)
-        max_15 = float(last_fc.get("maxPer15min", 0.0) or 0.0)
+        total_w = safe_float(last_fc.get("totalWindow", 0.0))
+        max_15 = safe_float(last_fc.get("maxPer15min", 0.0))
         if is_crit:
             fc_badge = "🌧️ <b>RIASZTÁSI KÜSZÖB FELETT</b>"
-        elif total_w > 0.0 or max_15 > 0.0:
+        elif total_w > 0.0 or max_15 >= 0.005:
             fc_badge = "🌦️ <b>Küszöb alatti szitálás</b>"
         else:
             fc_badge = "☀️ <b>Száraz, nincs csapadék</b>"
@@ -539,8 +616,8 @@ def build_forecast_report_html(
     max_15 = float(analysis["maxPer15min"])
 
     if is_crit:
-        banner = f"🌧️ <b>{html.escape(analysis['rainCategory'])}</b>"
-    elif total_w > 0.0 or max_15 > 0.0:
+        banner = f"{alert_level_icon(int(analysis.get('rainLevel', 1)))} <b>{html.escape(analysis['rainCategory'])}</b>"
+    elif total_w > 0.0 or max_15 >= 0.005:
         banner = "🌦️ <b>Minimális, küszöb alatti csapadék</b>"
     else:
         banner = "☀️ <b>Száraz, nem várható eső</b>"
@@ -565,15 +642,10 @@ def build_forecast_report_html(
         f"• 15 perces csúcs: <b>{max_15:.2f} mm</b> ({html.escape(analysis['maxPer15minDesc'])})",
         f"• Várható esőkezdet: <code>{html.escape(start_txt)}</code>",
         "",
-        "🕒 <b>15 perces bontás (következő 2,5 óra):</b>",
+        "🕒 <b>15 perces esőmátrix (következő 2,5 óra):</b>",
+        "<pre>" + html.escape(format_rain_matrix(series)) + "</pre>",
+        f"<i>{html.escape(RAIN_MATRIX_LEGEND)}</i>",
     ])
-
-    timeline_lines = []
-    for t_iso, val in series:
-        hhmm = format_api_time_short(t_iso)
-        icon = rain_slot_icon(val)
-        timeline_lines.append(f"{icon} {hhmm}  {val:.2f} mm")
-    lines.append("<pre>" + html.escape("\n".join(timeline_lines)) + "</pre>")
 
     return "\n".join(lines)
 
@@ -665,7 +737,7 @@ def fetch_forecast() -> dict:
     for attempt in range(1, MAX_TRIES + 1):
         attempts_used = attempt
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/3.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "rain-alert-python/3.4"})
             with urllib.request.urlopen(req, timeout=API_TIMEOUT_SEC) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if not isinstance(data, dict):
@@ -721,17 +793,22 @@ def analyze_rain(data: dict) -> tuple[dict, list[tuple[str, float]]]:
     total_for_level = round_half_up(total_raw, 1)
     critical = max_per_15min >= 0.02 or total_window >= 0.2
 
-    rain_start_time = next(
-        (t for t, val in valid_pairs if val >= 0.02),
-        next((t for t, val in valid_pairs if val > 0.0), None),
-    )
-    if total_window <= 0.0 and max_per_15min <= 0.0:
+    has_visible_rain = total_window > 0.0 or max_per_15min >= 0.005
+    if has_visible_rain:
+        rain_start_time = next(
+            (t for t, val in valid_pairs if val >= 0.02),
+            next(
+                (t for t, val in valid_pairs if val >= 0.005),
+                next((t for t, val in valid_pairs if val > 0.0), None),
+            ),
+        )
+    else:
         rain_start_time = None
 
     if not critical:
         level = 0
         category = "Nincs riasztási fokozat"
-        if total_window > 0.0 or max_per_15min > 0.0:
+        if has_visible_rain:
             advice = "Csak minimális, riasztási küszöb alatti csapadék várható."
         else:
             advice = "Nincs várható csapadék a következő 2,5 órában."
@@ -760,7 +837,7 @@ def analyze_rain(data: dict) -> tuple[dict, list[tuple[str, float]]]:
     analysis = {
         "critical": critical,
         "maxPer15min": max_per_15min,
-        "maxPer15minDesc": describe_15min_rain(max_per_15min),
+        "maxPer15minDesc": describe_15min_rain(max_per_15min if has_visible_rain else 0.0),
         "totalWindow": total_window,
         "totalWindowDesc": describe_total_window_rain(total_window),
         "firstTime": first_time,
@@ -940,19 +1017,10 @@ def main() -> None:
             last_alert = state.get("lastAlertSentAt")
             if not is_valid_number(last_alert) or (now_ts - float(last_alert)) >= ONE_HOUR_SEC:
                 current_step = "Send Rain Alert Telegram"
-                subject = f"Esőriasztás [{fresh_analysis['rainCategory']}]"
-                rain_start = fresh_analysis["rainStartTime"] or fresh_analysis["firstTime"]
-                body = (
-                    f"{fresh_analysis['rainAdvice']}\n\n"
-                    f"Várható összmennyiség (következő 2,5 óra): {fresh_analysis['totalWindow']} mm "
-                    f"({fresh_analysis['totalWindowDesc']})\n"
-                    f"15 perces csúcsintenzitás: {fresh_analysis['maxPer15min']} mm "
-                    f"({fresh_analysis['maxPer15minDesc']})\n"
-                    f"Várható esőkezdet: {rain_start}"
-                )
-                send_telegram(subject, body, state)
+                alert_html = build_alert_report_html(fresh_analysis, fresh_series, fetched_at_iso)
+                send_telegram_html_with_fallback(alert_html, state=state)
                 state["lastAlertSentAt"] = now_ts
-                print(f"Esőriasztás elküldve Telegramon: {subject}")
+                print(f"Esőriasztás elküldve Telegramon: {fresh_analysis['rainCategory']}")
             else:
                 print("Kritikus eső várható, de 1 órán belül már ment ki riasztás.")
         else:
