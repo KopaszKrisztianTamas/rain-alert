@@ -13,8 +13,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # --- Konfiguráció ---
-LATITUDE = "46.227767415836325"
-LONGITUDE = "20.167480990047505"
+LATITUDE = os.environ.get("LATITUDE", "")
+LONGITUDE = os.environ.get("LONGITUDE", "")
 TIMEZONE = ZoneInfo("Europe/Budapest")
 API_URL = "https://api.open-meteo.com/v1/forecast"
 
