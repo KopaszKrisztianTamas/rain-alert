@@ -10,17 +10,17 @@
   "lastTelegramAt": "2026-12-28T17:45:44+01:00",
   "lastTelegramError": null,
   "lastTelegramUpdateId": 608127533,
-  "lastForecastAt": "2026-12-28T17:45:43+01:00",
+  "lastForecastAt": "2026-12-29T09:00:59+01:00",
   "lastForecast": {
-    "critical": true,
-    "maxPer15min": 0.1,
-    "maxPer15minDesc": "szemerkélő / gyenge eső",
-    "totalWindow": 0.62,
-    "totalWindowDesc": "szemerkélő / gyenge eső",
-    "firstTime": "2026-12-28T17:45",
-    "rainStartTime": "2026-12-28T17:45",
-    "rainLevel": 1,
-    "rainCategory": "1. fokozat - Mérsékelt, áztató eső",
-    "rainAdvice": "Mérsékelt eső közeleg 2,5 órán belül – indulj el futni azonnal mert később már csak ENYHE esőben lehet!"
+    "critical": false,
+    "maxPer15min": 0.0,
+    "maxPer15minDesc": "nincs csapadék",
+    "totalWindow": 0.0,
+    "totalWindowDesc": "nincs csapadék",
+    "firstTime": "2026-12-29T09:00",
+    "rainStartTime": null,
+    "rainLevel": 0,
+    "rainCategory": "Nincs riasztási fokozat",
+    "rainAdvice": "Nincs várható csapadék a következő 2,5 órában."
   }
 }
