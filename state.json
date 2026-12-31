@@ -1,6 +1,6 @@
 {
   "state": "OK",
-  "consecutiveFailures": 0,
+  "consecutiveFailures": 1,
   "consecutiveSuccesses": 0,
   "lastAlertSentAt": 1798476343.8761313,
   "errorHandlerState": "OK",
@@ -9,7 +9,7 @@
   "lastTelegramStatus": "OK",
   "lastTelegramAt": "2026-12-28T17:45:44+01:00",
   "lastTelegramError": null,
-  "lastTelegramUpdateId": 608127534,
+  "lastTelegramUpdateId": 608127535,
   "lastForecastAt": "2026-12-31T10:15:51+01:00",
   "lastForecast": {
     "critical": false,
